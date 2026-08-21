@@ -1,135 +1,73 @@
 # bom
 
-Maps **classes to the dependencies that provide them**.
+Maps **classes to the dependencies that provide them** — and tells you whether a
+duplicate class is a *real* runtime conflict or a *phantom* (build-time-only jar).
 
-Two questions, two tools:
-
-1. *"Which dependency provides class X in my project?"* → `resolver` (phase 1, works today)
-2. *"Which artifacts on Maven Central could provide class X?"* → global Symbol Ownership index (phase 2, see Roadmap)
+![bom pipeline](graph.png)
 
 ## Modules
 
-| Module         | Purpose                                                              |
-|----------------|----------------------------------------------------------------------|
-| `scanner-core` | Bytecode scanning lib: jar/aar → symbols + type references (ASM)     |
-| `resolver`     | CLI: resolves a project's classpath, scans it, produces the mapping  |
-| `indexer`      | Phase 2 POC: indexes one project's dependency set into Postgres      |
+| Module | Purpose |
+|---|---|
+| `scanner-core` | ASM scanner: jar/aar → class symbols (fqn, kind, hierarchy) |
+| `resolver` | exports a Gradle project's resolved classpath, scans it, writes `bom-report.json` |
+| `indexer` | scans one project's dependency set into Postgres; ownership queries; web UI |
 
-## Quickstart
+## How it works
 
-```bash
-just db-up          # optional: Postgres on localhost:5434 (docker compose)
-just scan ../time-tracker-backend
-```
-
-The resolver:
-
-1. Injects a Gradle init script into the target project and exports its fully
-   resolved classpath (`<project>/build/bom-classpath.txt`)
-2. Scans every jar with ASM — no method bodies, just names/hierarchies/descriptors
-3. Scans the target project's own compiled classes (`**/build/classes/*/main/**`)
-4. Classifies every referenced type:
-   - `resolved` → owning GAV(s)
-   - `jdk` → provided by the JDK
-   - `unresolved` → not on the classpath (generated code, reflection, shading)
-5. Writes `<project>/build/bom-report.json` + prints a summary
-
-### Output example
-
-```
-=== bom summary ===
-jars: 142 | user classes: 87
-refs: 3210 resolved | 890 jdk | 12 unresolved
-conflicting classes (same fqn in multiple artifacts): 34
-
-conflicts (first 10):
-  com.google.common.collect.ImmutableMap -> com.google.guava:guava:33.4.8-jre, org.example:shaded-copy:1.0
-```
-
-### Flags
+1. **Export** the target's resolved classpath (`BOM|g|a|v|classifier|ext|path` lines;
+   `BOMRT|…` marks artifacts known to ship at runtime).
+2. **Scan** every jar with ASM — names/hierarchies only, no method bodies.
+3. **Persist** `artifacts ← classes` into Postgres (`db/init.sql`), each artifact
+   tagged `runtime` true/false.
+4. **Classify**: a conflicting FQN is *real* only if ≥2 of its providers are
+   runtime artifacts; otherwise it is a *phantom* (build/test-time noise).
+5. **Query** via CLI (`--query <fqn>`) or the web UI (search, conflict badges,
+   artifact list).
 
 ```bash
-./gradlew :resolver:run --args="--project <dir> [options]"
-
---classpath-file <f>    skip gradle, use a pre-exported BOM|... dump
---export-only           only write build/bom-classpath.txt
---out <file.json>       report path (default <project>/build/bom-report.json)
---db                    persist jars + classes into Postgres (schema: db/init.sql)
---db-url/--db-user/--db-password   override env BOM_DB_URL / BOM_DB_USER / BOM_DB_PASSWORD
-```
-
-## Database
-
-```bash
-just db-up      # postgres:17-alpine, port 5434, schema auto-applied
-just db-reset   # drop volume + recreate
-```
-
-Schema (`db/init.sql`): `artifacts(g,a,v,classifier)` ← `classes(fqn, package, kind, ...)`,
-indexed by `fqn` for fast "who owns this class" lookups. The indexer (below) feeds the
-same schema.
-
-## Indexer (phase 2 POC)
-
-Builds the symbol-ownership index for **one project's dependency set** instead of all of
-Maven Central. Input is the resolver's classpath dump or report; artifacts already in the
-local Gradle cache are reused as-is, everything else is downloaded from Maven Central into
-a local mirror cache before scanning. Results land in the same Postgres schema.
-
-```bash
-just index ../time-tracker-backend          # index + persist
+just db-up                                # postgres :5434 (docker compose)
+just scan <project>                       # phase 1: classpath → report json
+just index <project>                      # phase 2: scan jars → DB
 just owners com.google.common.collect.ImmutableMap
+just ui                                   # explorer → http://localhost:8090
 ```
 
-```
-=== bom indexer ===
-input lines: 10411 | unique artifacts: 775 | skipped (non-jar ext): 4
+## Key ideas
 
---- summary ---
-resolved: reused-from-disk=775 downloaded=0 failed=0
-scanned: 775 jars | 218160 classes persisted
-```
+- **Conflict counts are meaningless without a runtime/build-time split.** A large
+  share of "duplicate classes" on a resolved configuration classpath come from
+  build-time-only artifacts (compilers, tooling jars, stale versions pulled by dev
+  or test configurations) and never ship. Only providers present at runtime can
+  collide in a running JVM.
+- **Presence beats order** for modern loaders (e.g. Quarkus fast-jar has no linear
+  classpath); plain `-cp`/manifest apps resolve first-on-classpath wins.
+- **GAV is an address**: no local cache needed — any artifact can be fetched from
+  Maven Central by deterministic URL, scanned, and checksum-verified against
+  `gradle/verification-metadata.xml`.
 
-Useful flags beyond the resolver-style `--db*` ones:
+## Scanning safely
+
+**Gradle's classpath is computed *by* its build logic** — `build.gradle.kts` is a
+program, so any faithful resolution (even `gradle dependencies`) executes
+configuration-phase plugin/build-script code. Maven is the opposite: `pom.xml` is
+data, safe to parse.
+
+| Trust level | Gradle | Maven |
+|---|---|---|
+| own projects | current exporter (runs build config) | `dependency:build-classpath` (1 plugin, no lifecycle) |
+| untrusted repos | run exporter in hardened container (below) | embed maven-resolver/Aether — zero project code runs |
+| CI bulk, approximate | parse `gradle/dependency-locks/*.lockfile` (data-only; opt-in, may drift) | parse POMs directly |
+
+Sandbox recipe (source read-only, no network, no host creds):
 
 ```bash
---repo-url <url>     Maven repository base (default https://repo1.maven.org/maven2)
---cache-dir <dir>    local mirror cache (default build/indexer-cache)
---limit <n>          only index the first n unique artifacts (smoke tests)
---no-local           ignore gradle-cache files; fetch everything over HTTP
---dry-run            resolve sources only (copy/download), no scan/persist
---query <fqn>        print indexed owners of a class FQN and exit
+docker run --rm --network=none \
+  -v "$PROJECT:/src-ro:ro" -v bom-scan-cache:/cache \
+  -e GRADLE_USER_HOME=/cache/gradle \
+  --memory=2g --cpus=2 --cap-drop=ALL --security-opt=no-new-privileges \
+  scanner-image sh -c 'cp -r /src-ro /work && /opt/bom/bin/resolver --project /work'
 ```
 
-### Web UI
-
-Browse what got indexed: class search with owner GAVs, conflict highlighting,
-artifact list by class count. Zero dependencies (JDK HttpServer + one HTML page).
-
-```bash
-just ui          # → http://localhost:8090
-```
-
-Endpoints: `/` (explorer), `/api/search?q=`, `/api/stats`, `/api/artifacts`.
-
-## Development
-
-```bash
-just test    # ./gradlew test
-```
-
-## Limitations (phase 1)
-
-- Gradle projects only (Maven support = swap the exporter)
-- References come from signatures/descriptors/annotations — types used *only*
-  inside method bodies are not collected
-- User classes are read from compiled output; run a build first
-
-## Roadmap
-
-- [x] Phase 2 (POC): `indexer` — indexes a project's resolved dependency set
-      (local cache reuse + Maven Central downloads) into the `classes` table;
-      ownership query via `--query` / `just owners`. Full Central-wide crawl still open.
-- [ ] Query API over the global index (`GET /v1/classes/{fqn}/owners`)
-- [ ] Maven + Bazel exporters
-- [ ] Method-level symbol granularity
+Lockfile mode needs no jar paths: GAV → deterministic Maven Central URL → download →
+scan. Per-config filenames give the runtime/build split for free.
